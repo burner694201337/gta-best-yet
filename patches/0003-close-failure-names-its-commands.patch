@@ -1,0 +1,24 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 601e5fd..340de6c 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -6999,6 +6999,19 @@ impl HostList {
+         }
+         // SAFETY: our list.
+         if let Err(e) = unsafe { self.list.Close() } {
++            // Name what was recorded: with DRED on, the list kept one note per command.
++            #[cfg(feature = "diagnostics")]
++            {
++                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
++                let from = notes.len().saturating_sub(24);
++                tracing::error!("the list that did not close recorded {} commands; the last {}:", notes.len(), notes.len() - from);
++                for (i, (what, range)) in notes.iter().enumerate().skip(from) {
++                    match range {
++                        Some((address, bytes)) => tracing::error!("  {i}: {what} (reads {address:#x}, {bytes} bytes)"),
++                        None => tracing::error!("  {i}: {what}"),
++                    }
++                }
++            }
+             fail(format_args!(
+                 "a host command list did not close ({e}): a command recorded into it was invalid"
+             ));

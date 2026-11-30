@@ -1,0 +1,58 @@
+diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
+index e23cb64..463ada4 100644
+--- a/crates/victory-gpu/src/host/menu.rs
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -1084,10 +1084,12 @@ impl Menu {
+         if self.failed {
+             return;
+         }
+-        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
++        // Closed: the frame-rate line under the numbers panel, so both are on the picture at
++        // once; F3 hides the two of them together (the panel owns that flag).
+         let open = Self::open();
++        let panel_shown = crate::host::panel::shown().load(std::sync::atomic::Ordering::Relaxed);
+         let line = if open { None } else { fps_line() };
+-        if !open && line.is_none() {
++        if !open && (!panel_shown || line.is_none()) {
+             return;
+         }
+         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
+@@ -1116,7 +1118,16 @@ impl Menu {
+             None => size(scale),
+         };
+         let (w, h) = (w.min(width), h.min(height));
+-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
++        // The line goes under the panel's box when the panel is up; the open menu is centered.
++        let (x, y) = if line.is_some() {
++            let (_, panel_h) = crate::host::panel::pixels(scale);
++            if panel_h + h > height {
++                return;
++            }
++            (0, panel_h)
++        } else {
++            ((width - w) / 2, (height - h) / 2)
++        };
+         let list = &list.list;
+         // SAFETY: an open list and live resources; the box lies within both.
+         unsafe {
+@@ -1142,7 +1153,19 @@ impl Menu {
+                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+             };
+-            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
++            // The canvas the footprint above names is the most this copy can read: a line
++            // longer than the canvas (the status line can be) used to ask for a box past it,
++            // and D3D12 then refuses the whole command list (0x80070057, "the source box
++            // extends past ... the source subresource"), which ended the run.
++            let (canvas_w, canvas_h) = size(scale);
++            let part = D3D12_BOX {
++                left: 0,
++                top: 0,
++                front: 0,
++                right: w.min(canvas_w),
++                bottom: h.min(canvas_h),
++                back: 1,
++            };
+             list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
+         }
+     }

@@ -1,0 +1,73 @@
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index f5d3b0a..39ce054 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1269,7 +1269,9 @@ extern "system" fn copy_texture_region(
+         ensure_state(list, dst.resource, COPY_DEST);
+         let mut to_location = dst;
+         to_location.resource = to.as_raw().cast_const().cast();
+-        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
++        // SAFETY: the title's box, read once; the source is a live host texture or a buffer.
++        let clamped = unsafe { source_box_clamped((!source_box.is_null()).then(|| *source_box), src) };
++        let host_box = clamped.as_ref().map(|b| b as *const D3D12_BOX);
+         #[cfg(feature = "diagnostics")]
+         {
+             let text = || {
+@@ -1311,6 +1313,46 @@ extern "system" fn copy_texture_region(
+     let _ = (this, dst, x, y, z, src, source_box);
+ }
+ 
++/// The title's box, clamped to the texture it reads.
++///
++/// The box is in the title's own texture's coordinates, but the host texture this call
++/// records onto can be smaller (an aliased view keeps only part of it, a level of its own,
++/// a staged piece). A box reaching past the subresource makes D3D12 refuse the *whole*
++/// command list with 0x80070057 ("the source box extends past ... the source subresource"),
++/// which ends the run on a host GPU failure - so it is clamped here, and said out loud once
++/// per size pair so the site that hands the mismatched pair over can be found.
++#[cfg(windows)]
++#[allow(unsafe_code)]
++unsafe fn source_box_clamped(boxed: Option<[u32; 6]>, src: CopyLocation) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_BOX> {
++    use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
++    let b = boxed?;
++    let mut out = D3D12_BOX { left: b[0], top: b[1], front: b[2], right: b[3], bottom: b[4], back: b[5] };
++    if let Some(texture) = crate::resource::host_resource(src.resource) {
++        // SAFETY: a live host texture.
++        let d = unsafe { texture.GetDesc() };
++        let width = d.Width as u32;
++        let depth = u32::from(d.DepthOrArraySize);
++        if out.right > width || out.bottom > d.Height || out.back > depth {
++            static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
++            if SAID.set(()).is_ok() {
++                tracing::warn!(
++                    box_right = out.right,
++                    box_bottom = out.bottom,
++                    box_back = out.back,
++                    width,
++                    height = d.Height,
++                    depth,
++                    "a copy box reaches past the texture it reads (the title's coordinates, a smaller host texture): clamped; this is the path behind a list that fails to close"
++                );
++            }
++            out.right = out.right.min(width);
++            out.bottom = out.bottom.min(d.Height);
++            out.back = out.back.min(depth);
++        }
++    }
++    Some(out)
++}
++
+ /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
+ /// into `list`, or says why not.
+ #[cfg(windows)]
+@@ -1356,7 +1398,9 @@ fn read_back(
+     let mut to = dst;
+     to.resource = buffer.as_raw().cast_const().cast();
+     to.footprint = footprint;
+-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
++    // SAFETY: the title's box, read once; `texture` is the live host texture it reads.
++    let clamped = unsafe { source_box_clamped((!source_box.is_null()).then(|| *source_box), src) };
++    let host_box = clamped.as_ref().map(|b| b as *const D3D12_BOX);
+     #[cfg(feature = "diagnostics")]
+     list.note_op(|| {
+         format!(

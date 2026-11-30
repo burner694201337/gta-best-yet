@@ -1,0 +1,17 @@
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 314a61c..36e25b8 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -48,6 +48,12 @@ pub(super) fn shown() -> &'static AtomicBool {
+     SHOWN.get_or_init(|| AtomicBool::new(asked()))
+ }
+ 
++/// The panel's box in pixels at `scale`: the status line is drawn below it, so both are
++/// on the picture at once and F3 hides the two of them together.
++pub(super) fn pixels(scale: u32) -> (u32, u32) {
++    size(PANEL, scale)
++}
++
+ /// F3 was pressed since the last call, with one of our windows in front.
+ fn pressed() -> bool {
+     static DOWN: AtomicBool = AtomicBool::new(false);

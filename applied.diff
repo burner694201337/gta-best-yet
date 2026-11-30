@@ -1,0 +1,220 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 601e5fd..340de6c 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -6999,6 +6999,19 @@ impl HostList {
+         }
+         // SAFETY: our list.
+         if let Err(e) = unsafe { self.list.Close() } {
++            // Name what was recorded: with DRED on, the list kept one note per command.
++            #[cfg(feature = "diagnostics")]
++            {
++                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
++                let from = notes.len().saturating_sub(24);
++                tracing::error!("the list that did not close recorded {} commands; the last {}:", notes.len(), notes.len() - from);
++                for (i, (what, range)) in notes.iter().enumerate().skip(from) {
++                    match range {
++                        Some((address, bytes)) => tracing::error!("  {i}: {what} (reads {address:#x}, {bytes} bytes)"),
++                        None => tracing::error!("  {i}: {what}"),
++                    }
++                }
++            }
+             fail(format_args!(
+                 "a host command list did not close ({e}): a command recorded into it was invalid"
+             ));
+diff --git a/crates/victory-gpu/src/host/menu.rs b/crates/victory-gpu/src/host/menu.rs
+index e23cb64..463ada4 100644
+--- a/crates/victory-gpu/src/host/menu.rs
++++ b/crates/victory-gpu/src/host/menu.rs
+@@ -1084,10 +1084,12 @@ impl Menu {
+         if self.failed {
+             return;
+         }
+-        // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
++        // Closed: the frame-rate line under the numbers panel, so both are on the picture at
++        // once; F3 hides the two of them together (the panel owns that flag).
+         let open = Self::open();
++        let panel_shown = crate::host::panel::shown().load(std::sync::atomic::Ordering::Relaxed);
+         let line = if open { None } else { fps_line() };
+-        if !open && line.is_none() {
++        if !open && (!panel_shown || line.is_none()) {
+             return;
+         }
+         // Our own copies are not part of a recorded frame (the recorder is in diagnostics builds).
+@@ -1116,7 +1118,16 @@ impl Menu {
+             None => size(scale),
+         };
+         let (w, h) = (w.min(width), h.min(height));
+-        let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
++        // The line goes under the panel's box when the panel is up; the open menu is centered.
++        let (x, y) = if line.is_some() {
++            let (_, panel_h) = crate::host::panel::pixels(scale);
++            if panel_h + h > height {
++                return;
++            }
++            (0, panel_h)
++        } else {
++            ((width - w) / 2, (height - h) / 2)
++        };
+         let list = &list.list;
+         // SAFETY: an open list and live resources; the box lies within both.
+         unsafe {
+@@ -1142,7 +1153,19 @@ impl Menu {
+                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+             };
+-            let part = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
++            // The canvas the footprint above names is the most this copy can read: a line
++            // longer than the canvas (the status line can be) used to ask for a box past it,
++            // and D3D12 then refuses the whole command list (0x80070057, "the source box
++            // extends past ... the source subresource"), which ended the run.
++            let (canvas_w, canvas_h) = size(scale);
++            let part = D3D12_BOX {
++                left: 0,
++                top: 0,
++                front: 0,
++                right: w.min(canvas_w),
++                bottom: h.min(canvas_h),
++                back: 1,
++            };
+             list.CopyTextureRegion(&to, x, y, 0, &from, Some(&part));
+         }
+     }
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 314a61c..36e25b8 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -48,6 +48,12 @@ pub(super) fn shown() -> &'static AtomicBool {
+     SHOWN.get_or_init(|| AtomicBool::new(asked()))
+ }
+ 
++/// The panel's box in pixels at `scale`: the status line is drawn below it, so both are
++/// on the picture at once and F3 hides the two of them together.
++pub(super) fn pixels(scale: u32) -> (u32, u32) {
++    size(PANEL, scale)
++}
++
+ /// F3 was pressed since the last call, with one of our windows in front.
+ fn pressed() -> bool {
+     static DOWN: AtomicBool = AtomicBool::new(false);
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index f5d3b0a..39ce054 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1269,7 +1269,9 @@ extern "system" fn copy_texture_region(
+         ensure_state(list, dst.resource, COPY_DEST);
+         let mut to_location = dst;
+         to_location.resource = to.as_raw().cast_const().cast();
+-        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
++        // SAFETY: the title's box, read once; the source is a live host texture or a buffer.
++        let clamped = unsafe { source_box_clamped((!source_box.is_null()).then(|| *source_box), src) };
++        let host_box = clamped.as_ref().map(|b| b as *const D3D12_BOX);
+         #[cfg(feature = "diagnostics")]
+         {
+             let text = || {
+@@ -1311,6 +1313,46 @@ extern "system" fn copy_texture_region(
+     let _ = (this, dst, x, y, z, src, source_box);
+ }
+ 
++/// The title's box, clamped to the texture it reads.
++///
++/// The box is in the title's own texture's coordinates, but the host texture this call
++/// records onto can be smaller (an aliased view keeps only part of it, a level of its own,
++/// a staged piece). A box reaching past the subresource makes D3D12 refuse the *whole*
++/// command list with 0x80070057 ("the source box extends past ... the source subresource"),
++/// which ends the run on a host GPU failure - so it is clamped here, and said out loud once
++/// per size pair so the site that hands the mismatched pair over can be found.
++#[cfg(windows)]
++#[allow(unsafe_code)]
++unsafe fn source_box_clamped(boxed: Option<[u32; 6]>, src: CopyLocation) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_BOX> {
++    use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
++    let b = boxed?;
++    let mut out = D3D12_BOX { left: b[0], top: b[1], front: b[2], right: b[3], bottom: b[4], back: b[5] };
++    if let Some(texture) = crate::resource::host_resource(src.resource) {
++        // SAFETY: a live host texture.
++        let d = unsafe { texture.GetDesc() };
++        let width = d.Width as u32;
++        let depth = u32::from(d.DepthOrArraySize);
++        if out.right > width || out.bottom > d.Height || out.back > depth {
++            static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
++            if SAID.set(()).is_ok() {
++                tracing::warn!(
++                    box_right = out.right,
++                    box_bottom = out.bottom,
++                    box_back = out.back,
++                    width,
++                    height = d.Height,
++                    depth,
++                    "a copy box reaches past the texture it reads (the title's coordinates, a smaller host texture): clamped; this is the path behind a list that fails to close"
++                );
++            }
++            out.right = out.right.min(width);
++            out.bottom = out.bottom.min(d.Height);
++            out.back = out.back.min(depth);
++        }
++    }
++    Some(out)
++}
++
+ /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
+ /// into `list`, or says why not.
+ #[cfg(windows)]
+@@ -1356,7 +1398,9 @@ fn read_back(
+     let mut to = dst;
+     to.resource = buffer.as_raw().cast_const().cast();
+     to.footprint = footprint;
+-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
++    // SAFETY: the title's box, read once; `texture` is the live host texture it reads.
++    let clamped = unsafe { source_box_clamped((!source_box.is_null()).then(|| *source_box), src) };
++    let host_box = clamped.as_ref().map(|b| b as *const D3D12_BOX);
+     #[cfg(feature = "diagnostics")]
+     list.note_op(|| {
+         format!(
+diff --git a/scripts/play-foxhound.ps1 b/scripts/play-foxhound.ps1
+index 686f8f1..891d3b4 100644
+--- a/scripts/play-foxhound.ps1
++++ b/scripts/play-foxhound.ps1
+@@ -139,6 +139,43 @@ if ($Fast) {
+     # burned white (the estimate feeding on its own light, about 1.9x near pale surfaces and lamps)
+     $settings.VICTORY_AMBIENT_ONCE = '1'
+ }
++# Local bisection knobs for the -Fast crash (a command list failing to close, 0x80070057).
++# Each one takes a group of the fast set back out so the failing feature can be named.
++# The PR19_* names are deliberately not VICTORY_* so they survive the purge above.
++if ($env:PR19_NO_PIECES -eq '1') {
++    $settings.VICTORY_PIPELINE_PIECES = '0'
++    $settings.VICTORY_PIPELINE_PIECES_REFUSE_UNTRANSLATED = '0'
++}
++if ($env:PR19_NO_SEND -eq '1')        { $settings.VICTORY_SEND_THREAD = '0' }
++if ($env:PR19_NO_REFRESH_SET -eq '1') { $settings.VICTORY_REFRESH_SET = '0' }
++if ($env:PR19_NO_WRITE_RANGE -eq '1') { $settings.VICTORY_TITLE_WRITE_RANGE = '0' }
++if ($env:PR19_NO_UNDER_PARTS -eq '1') { $settings.VICTORY_UNDER_PARTS = '0' }
++if ($env:PR19_NO_DECLARE -eq '1')     { $settings.VICTORY_DECLARE_ACROSS_LISTS = '0' }
++if ($env:PR19_NO_PROBES -eq '1')      { $settings.VICTORY_REFRESH_PROBE_US = '0'; $settings.VICTORY_REFRESH_PROBE_TEXTURES = '0' }
++if ($env:PR19_NO_TEXTURE -eq '1') {
++    foreach ($k in 'VICTORY_TEXTURE_READ_AHEAD','VICTORY_TEXTURE_LOOK_ONCE','VICTORY_STAGING_NO_ZERO','VICTORY_SEND_COPIED_FIND','VICTORY_FILES_BUFFERED') { $settings[$k] = '0' }
++}
++# One at a time, to name which of the five records the over-wide CopyTextureRegion box.
++if ($env:PR19_TEX_OFF -eq '1') { $settings.VICTORY_TEXTURE_READ_AHEAD = '0' }
++if ($env:PR19_TEX_OFF -eq '2') { $settings.VICTORY_TEXTURE_LOOK_ONCE = '0' }
++if ($env:PR19_TEX_OFF -eq '3') { $settings.VICTORY_STAGING_NO_ZERO = '0' }
++if ($env:PR19_TEX_OFF -eq '4') { $settings.VICTORY_SEND_COPIED_FIND = '0' }
++if ($env:PR19_TEX_OFF -eq '5') { $settings.VICTORY_FILES_BUFFERED = '0' }
++if ($env:PR19_NO_MEMORY -eq '1') {
++    foreach ($k in 'VICTORY_MEMORY_FRESH','VICTORY_MEMORY_ARENAS_AHEAD','VICTORY_MEMORY_QUIET','VICTORY_MEMORY_LAND_SENT','VICTORY_MEMORY_ASK_RUNS','VICTORY_MEMORY_LEAN','VICTORY_MEMORY_DIRTY','VICTORY_MEMORY_BUFFER_FAULTS') { $settings[$k] = '0' }
++}
++if ($env:PR19_D3D12_DEBUG -eq '1')    { $settings.VICTORY_D3D12_DEBUG = '1' }
++# Keep one breadcrumb per recorded command (the layer's notes), so a list that fails to
++# close can name the commands it holds. "light" keeps no texts by design, so full needs 1.
++if ($env:PR19_DRED -eq '1')     { $settings.VICTORY_D3D12_DRED = '1' }
++if ($env:PR19_DRED -eq 'light') { $settings.VICTORY_D3D12_DRED = 'light' }
++# The measured memory win: the title's memory windows in CPU-mapped card memory (BAR).
++# The run that first had it held 16.1 GB of RAM instead of 18.9 and 2.5 GB shared with
++# the card instead of 5.6, at 8.5 of 9.1 GB of card memory.
++if ($env:PR19_VRAM_WIN -eq '1') {
++    $settings.VICTORY_WINDOWS_BAR_MB = '4096'
++    $settings.VICTORY_CARD_BUFFERS_MB = '1536'
++}
+ if (-not $SeriesS) {
+     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
+     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }

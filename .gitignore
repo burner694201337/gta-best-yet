@@ -1,0 +1,8 @@
+# local run artefacts
+*.log
+*.png
+*.dmp
+*.tmp
+
+# build output of the snapshot
+source/target/
